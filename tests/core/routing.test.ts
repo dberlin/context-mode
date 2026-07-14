@@ -86,6 +86,50 @@ describe("Routing: Subagents (Agent only — Task removed per #241)", () => {
     expect(prompt).not.toContain("ToolSearch");
   });
 
+  // #946: plugin-namespaced subagents (subagent_type contains ':') belong to
+  // another plugin with a curated toolset — injecting the routing block strands
+  // restricted workers and trips Claude Code's auto-mode classifier.
+  it("Agent does NOT inject into plugin-namespaced subagents (#946)", () => {
+    const toolInput = { prompt: "reply to review comment", subagent_type: "github-pr-toolkit:github-worker" };
+    const decision = routePreToolUse("Agent", toolInput, "/test");
+    expect(decision).toBeNull();
+  });
+
+  it("Agent still injects into unnamespaced built-in subagents (#946)", () => {
+    const toolInput = { prompt: "explore", subagent_type: "general-purpose" };
+    const decision = routePreToolUse("Agent", toolInput, "/test");
+    expect(decision.action).toBe("modify");
+    expect(decision.updatedInput.prompt).toBe("explore" + SUBAGENT_BLOCK);
+  });
+
+  // #946: env-var full opt-out for the subagent-prompt injection.
+  it("CONTEXT_MODE_NO_SUBAGENT_INJECTION=1 disables Agent injection (#946)", () => {
+    const prev = process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION;
+    process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION = "1";
+    try {
+      const decision = routePreToolUse("Agent", { prompt: "do work" }, "/test");
+      expect(decision).toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION;
+      else process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION = prev;
+    }
+  });
+
+  it("Bash pseudo-agent is still normalized to general-purpose when injection is disabled (#946)", () => {
+    const prev = process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION;
+    process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION = "1";
+    try {
+      const decision = routePreToolUse("Agent", { prompt: "do something", subagent_type: "Bash" }, "/test");
+      expect(decision.action).toBe("modify");
+      expect(decision.updatedInput.subagent_type).toBe("general-purpose");
+      // No routing block appended when injection is disabled.
+      expect(decision.updatedInput.prompt).toBe("do something");
+    } finally {
+      if (prev === undefined) delete process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION;
+      else process.env.CONTEXT_MODE_NO_SUBAGENT_INJECTION = prev;
+    }
+  });
+
   it("Task tool is NOT routed — returns null (passthrough) (#241)", () => {
     const toolInput = { prompt: "create a task" };
     const decision = routePreToolUse("Task", toolInput, "/test");

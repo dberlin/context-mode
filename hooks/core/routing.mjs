@@ -107,6 +107,19 @@ function getBashNudgeMinCommandBytes() {
   return parsed;
 }
 
+// #946: full opt-out for the subagent-prompt injection. When set to "1"/"true"
+// the Agent handler skips appending the routing block entirely, mirroring the
+// existing env tunables. Operators reach for this when the injected block trips
+// Claude Code's auto-mode permission classifier (which reads the "keep output
+// out of the transcript" wording as a monitoring-evasion signature) and blocks
+// otherwise-legitimate subagent dispatches.
+const NO_SUBAGENT_INJECTION_ENV = "CONTEXT_MODE_NO_SUBAGENT_INJECTION";
+
+function subagentInjectionDisabled() {
+  const raw = process.env[NO_SUBAGENT_INJECTION_ENV];
+  return raw === "1" || raw === "true";
+}
+
 function defaultGuidanceId() {
   return process.env.VITEST_WORKER_ID
     ? `${process.ppid}-w${process.env.VITEST_WORKER_ID}`
@@ -901,16 +914,36 @@ export function routePreToolUse(toolName, toolInput, projectDir, platform, sessi
     // Without a bootstrap step the subagent is told to use ctx_* tools it cannot yet
     // invoke and stalls (see #724). Prepend the ToolSearch bootstrap for claude-code
     // (the default when platform is unset). Other platforms don't defer, so skip it.
-    const isClaudeCode = !platform || platform === "claude-code";
-    const subagentBlock = createRoutingBlock(t, {
-      includeCommands: false,
-      toolSearchBootstrap: isClaudeCode,
-    });
+    // #946: don't inject into subagents that don't belong to context-mode.
+    // A subagent_type containing ':' is plugin-namespaced (e.g.
+    // "github-pr-toolkit:github-worker") — it carries a curated toolset from
+    // another plugin that usually lacks the ctx_* tools. Injecting the routing
+    // block there (a) strands restricted/smaller workers with tools they can't
+    // call and (b) trips Claude Code's auto-mode classifier, which reads the
+    // block's "keep output out of the transcript" wording as a monitoring-
+    // evasion signature and rejects the dispatch — blaming the calling plugin
+    // for text it never wrote. context-mode ships no namespaced agents of its
+    // own, so this only ever spares other plugins' agents. Operators can also
+    // disable injection wholesale via CONTEXT_MODE_NO_SUBAGENT_INJECTION.
+    const skipInjection = subagentInjectionDisabled() || subagentType.includes(":");
 
-    const updatedInput =
-      subagentType === "Bash"
-        ? { ...toolInput, [fieldName]: prompt + subagentBlock, subagent_type: "general-purpose" }
-        : { ...toolInput, [fieldName]: prompt + subagentBlock };
+    const isClaudeCode = !platform || platform === "claude-code";
+    const subagentBlock = skipInjection
+      ? ""
+      : createRoutingBlock(t, {
+          includeCommands: false,
+          toolSearchBootstrap: isClaudeCode,
+        });
+
+    // "Bash" is not a real subagent type — normalize it to general-purpose even
+    // when the routing block is skipped. If there's neither a block to append
+    // nor a type to fix, leave the dispatch untouched (passthrough).
+    const needsTypeFix = subagentType === "Bash";
+    if (!subagentBlock && !needsTypeFix) return null;
+
+    const updatedInput = needsTypeFix
+      ? { ...toolInput, [fieldName]: prompt + subagentBlock, subagent_type: "general-purpose" }
+      : { ...toolInput, [fieldName]: prompt + subagentBlock };
 
     return { action: "modify", updatedInput };
   }
